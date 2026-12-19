@@ -964,6 +964,23 @@ button:focus-visible,input:focus-visible,select:focus-visible,[contenteditable]:
 /* ============ 设置面板：主题色 / 语言 / 工具栏透明度 ============ */
 #settingsPanel{left:0;bottom:66px;width:262px;border-radius:0 16px 16px 16px;padding:12px 14px}
 #settingsPanel::after{display:none}
+/* 屏幕小（横屏手机 / 预览器带原生栏）时，面板内容超出可视高度就内部滚动。
+   --panelMax 由脚本按 visualViewport 实时写入；大屏内容不超高，自然没有滚动条。 */
+#settingsPanel,#setPanel,#helpPanel{
+  max-height:var(--panelMax,calc(100dvh - 78px));
+  overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;
+  -webkit-overflow-scrolling:touch;touch-action:pan-y;
+  /* Windows / 各品牌桌面浏览器一律不显示滚动条，但滚轮、触控板、
+     触屏拖动照样能滚；Firefox 用 scrollbar-width，Chromium/Safari 用伪元素，
+     旧 Edge/IE 用 -ms-overflow-style，三套都覆盖 */
+  scrollbar-width:none;-ms-overflow-style:none;
+}
+#settingsPanel::-webkit-scrollbar,#setPanel::-webkit-scrollbar,
+#helpPanel::-webkit-scrollbar{display:none;width:0;height:0}
+/* 标题吸顶：滚到设置底部也随时能关掉面板 */
+#settingsPanel .ptitle{position:sticky;top:0;z-index:2;
+  margin:-12px -14px 8px;padding:12px 14px 8px;background:#fff;border-radius:16px 16px 0 0}
+body.dock-trans #settingsPanel .ptitle{background:rgba(30,33,38,.97)}
 .setSec{padding:9px 2px 11px;border-bottom:1px solid #eef2f7}
 .setSec:last-child{border-bottom:none;padding-bottom:2px}
 .setLab{font-size:12px;font-weight:700;color:#475569;margin-bottom:9px}
@@ -3651,6 +3668,15 @@ function togglePanel(sel){
   $('#btnMore').classList.toggle('on',sel==='#morePanel'&&!was);
   const bs=$('#btnStyle');if(bs)bs.classList.toggle('on',sel==='#stylePanel'&&!was);
 }
+/* 预览器 / 手机浏览器原生栏会吃掉可视高度，按 visualViewport 同步面板可滚动上限 */
+function fitPanels(){
+  const vv=window.visualViewport,
+        h=Math.min((vv&&vv.height)||innerHeight,innerHeight);
+  document.documentElement.style.setProperty('--panelMax',Math.max(140,h-78)+'px');
+}
+addEventListener('resize',fitPanels);
+if(window.visualViewport)visualViewport.addEventListener('resize',fitPanels);
+fitPanels();
 function tailTo(panel,btn){
   const a=panel.getBoundingClientRect(),b=btn.getBoundingClientRect();
   const x=Math.max(14,Math.min(a.width-14,b.left+b.width/2-a.left));
