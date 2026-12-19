@@ -2716,7 +2716,7 @@ ink.addEventListener('pointerdown',e=>{
      手机上地址栏 / 原生栏常在按下这一刻收起，若 lastRaw 为空，
      首个移动点会带着整栏偏移直接和起点连成一条又直又长的假线。 */
   st.lastRaw={x:p.x,y:p.y,t:e.timeStamp||performance.now()};
-  st.lastStep={x:0,y:0};st.lp={x:p.x,y:p.y};st.jumpN=0;
+  st.lastStep={x:0,y:0};st.lp={x:p.x,y:p.y};st.jumpN=0;st.stepAvg=0;
   if(st.current.tool==='eraser'){
     st.eraseBefore=pages[pi].ops.slice();st.eraseDone=0;
   }
@@ -2730,68 +2730,158 @@ function feedPoints(st,evs,r,ch){
      笔的中间凭空拉出一条又长又直的假线。电脑端通常只有一条通道，行为不变。 */
   if(ch){
     if(st.feedCh==null)st.feedCh=ch;
-    else if(st.feedCh!==ch)return;
+    else if(st.feedCh!==ch){
+      /* 手机 WebView 常在一笔中途把事件从 pointermove 切到 pointerrawupdate
+         （或反过来），甚至来回切。旧版一笔锁死首条通道，另一条通道的
+         所有事件被静默丢弃，一整笔 30~60 帧只剩 7 个点，跨步全靠直线
+         插值补出来 —— 就是「线那么直、还带直角」的老问题。
+         这里改成允许切换，但要求另一条通道连续两批都有事件才认，
+         避免偶发单帧噪声造成反复横跳。 */
+      st.otherN=(st.otherN||0)+1;
+      if(st.otherN<2)return;
+      st.feedCh=ch;st.otherN=0;st.chSwitch=true;
+    } else st.otherN=0;
   }
   const fc=feelCfg(),R=inkRect();
-  /* 落笔时冻结的基准（VIEW_OFF / INK_RECT）与此刻真实基准的差值。
-     书写途中如果原生栏 / 地址栏 / 容器版面又动了，按这个精确差值补偿本批点，
-     不再靠步子大小猜「漂移」——猜错会把正常快速划动当成漂移，算出一个
-     永久扣在后续点上的 bias，笔一快一慢后半笔就整段偏移。
-     r 是本次事件现读的画布矩形（pointermove / pointerrawupdate 传入）。 */
+  /* 真实基准差值：此刻 visualViewport 偏移 / 画布矩形 与落笔时冻结基准的差。
+     地址栏 / 原生栏动画时它逐帧变化，必须按批次补偿，书写途中不重冻基准。 */
   let fixX=0,fixY=0;
   const vv=window.visualViewport;
   if(vv){fixX=(vv.offsetLeft||0)-VIEW_OFF.x;fixY=(vv.offsetTop||0)-VIEW_OFF.y;}
   if(r){fixX-=(r.left-R.left);fixY-=(r.top-R.top);}
   if(Math.abs(fixX)<.5)fixX=0;
   if(Math.abs(fixY)<.5)fixY=0;
-  const basisFix=fixX!==0||fixY!==0;
-  if(basisFix)st.lp=null;              // 低通状态还是旧基准，别把新点拖回去
-  /* 用队列而不是 for-of：判定为「快速划动」时要把暂存的可疑点补回这一笔，
-     否则光丢掉它，前后两点又会连成一条直线。 */
-  const queue=Array.from(evs);
-  for(let qi=0;qi<queue.length;qi++){
-    const ev=queue[qi];
-    /* 合并点里偶尔混进别的手指 / 上一笔的旧事件：坐标会瞬间跳到另一个地方 */
+  /* 基准只在「相对上一批真的变了」时清一次低通状态；地址栏动画每批都清会让笔迹发抖 */
+  if(st.fx0===undefined||st.fx0!==fixX||st.fy0!==fixY){
+    if(st.lp)st.lp=null;
+    st.fx0=fixX;st.fy0=fixY;
+  }
+  /* 队列里只存「来源」不存算好的坐标：定性为基准平移后 bias 会变，
+     补回的暂存点和重新处理的当前点都必须按新 bias 现算，
+     否则补回的还是旧基准的坐标，会连出一条直竖线。 */
+  const queue=[];
+  let first=true;
+  for(const ev of evs){
     if(ev.pointerId!==undefined&&ev.pointerId!==st.id)continue;
-    const q=pos(ev,r);
-    let raw={x:q.x+fixX,y:q.y+fixY};
-    /* 量纲校验只挡 NaN / 物理像素量级那种极端异常值，不再丢弃「手指冲出板面」的点。
-       快速移动时手指本来就会划出板面，旧版直接 continue 会把这些点全丢：
-       暂存的可疑点永远等不到下一点定性，笔迹断在半路、回来时连成一条长直线，
-       看起来就像笔迹溢出 / 跑飞。canvas 自身会裁剪板外部分，DOM 不会溢出。 */
+    queue.push({ev,q:pos(ev),fx:fixX,fy:fixY,
+      t:ev.timeStamp||performance.now(),trusted:!!ev._trusted,
+      chFirst:st.chSwitch&&first});
+    first=false;
+  }
+  if(st.chSwitch)st.chSwitch=false;
+  const coord=it=>{
+    const b=st.bias||{x:0,y:0};
+    return {x:it.q.x+it.fx-b.x,y:it.q.y+it.fy-b.y};
+  };
+  for(let qi=0;qi<queue.length;qi++){
+    const it=queue[qi],ev=it.ev;
+    /* 事件坐标平移量（WebView 换基准）消失时及时归零：
+       比较「不扣 bias」与「扣 bias」哪个更接得上已写的上一笔。 */
+    if(st.bias&&st.lastRaw){
+      const b=st.bias,
+            noB={x:it.q.x+it.fx,y:it.q.y+it.fy},
+            wB={x:noB.x-b.x,y:noB.y-b.y},
+            dn=Math.hypot(noB.x-st.lastRaw.x,noB.y-st.lastRaw.y),
+            dw=Math.hypot(wB.x-st.lastRaw.x,wB.y-st.lastRaw.y),
+            lim=Math.max(35,(st.lastStep?Math.hypot(st.lastStep.x,st.lastStep.y):0)*1.5);
+      /* 平移结束那一帧，不扣 bias 的位置会跳到「一步 + 平移量」那么远
+         （约 1.7 倍典型步长以上），扣了 bias 反而接不上：这是可靠的恢复信号，
+         及时归零，不再让旧 bias 继续累加把后半笔带偏。正常书写 / 平移稳定
+         帧的 dn 都只有一步左右，不会误归零。 */
+      /* 只在「不扣 bias 接得上、扣了反而接不上」时归零（平移结束）。
+         预览器里恒定基准差生效期间恰好相反（扣了才接得上），
+         绝不能按"大跳"把补偿清掉，否则后半笔整段偏一截。 */
+      const lim2=Math.max(lim,(st.stepAvg||0)*1.7),
+            /* 中途出现的基准漂移 / 双重补偿：不扣 bias 明显接不上时及时归零。
+               但「落笔开头一次性设定的恒定基准差」（预览器原生栏高度）不能清，
+               它每帧都满足这个特征，清了补偿就全程失效。 */
+            restored=!st.biasConst&&(st.stepAvg||0)>0&&dn>st.stepAvg*1.7&&dw<st.stepAvg*.9&&dn-dw>30;
+      if((dn<lim2&&dw>dn+25)||restored){st.bias=null;st.biasConst=false;}
+    }
+    let raw=coord(it);
+    /* 量纲校验只挡 NaN / 物理像素量级那种极端异常值，不再丢弃「手指冲出板面」的点 */
     if(!isFinite(raw.x)||!isFinite(raw.y)||Math.abs(raw.x)>4096||Math.abs(raw.y)>4096)continue;
     const pt=ev.pointerType||'mouse',cur0=st.current;
-    /* 本点已被定性为「快速划动补回 / 野点处理」的可信点：不再进跳变检测。 */
-    let trust=false;
-    /* 暂存的可疑大步，只能被「下一个点跳回旧位置」证伪为单点野点：
-       · 下一点落在旧基准附近 → 单点野点，丢掉它，当前点照常用；
-       · 否则 → 就是人手在低采样下快速划动（一步跨得很大），把暂存点原样补回。
-       真基准漂移已由上面的 fixX/fixY 精确补偿，这里不再估算 bias。 */
+    let trust=!!it.trusted;
+    /* 通道刚切换：第一个点属于新基准，绝不直接连到旧笔尾。
+       暂存它，交给下一帧定性出两条通道的基准差（③ 平移分支会补偿），
+       切回来时 restored 归零，笔迹不断也不出现直竖线。 */
+    if(it.chFirst&&!trust&&st.lastRaw){
+      st.lp=null;
+      st.jump={it,x:raw.x,y:raw.y,t:it.t};
+      continue;
+    }
+    /* 暂存的可疑大步，用下一个点定性成三种情况（判据全部用未平滑的原始坐标）：
+       ① 单个野点：下一点跳回旧基准，只丢暂存点
+       ② 匀速快速划动：前后两步长度相近、方向一致，暂存点按当前 bias 补回
+       ③ 事件坐标整体平移：后续点连续落在同一新基准上，累计纯平移量补偿，笔不断 */
     if(st.jump&&cur0&&cur0.kind!=='shape'&&st.lastRaw){
-      const j=st.jump,ns=Math.hypot(raw.x-j.x,raw.y-j.y),
-            back=Math.hypot(raw.x-st.lastRaw.x,raw.y-st.lastRaw.y);
+      const j=st.jump,c=coord(j.it),
+            big={x:c.x-st.lastRaw.x,y:c.y-st.lastRaw.y},
+            s2={x:raw.x-c.x,y:raw.y-c.y},
+            nb=Math.hypot(big.x,big.y),ns=Math.hypot(s2.x,s2.y),
+            back=Math.hypot(raw.x-st.lastRaw.x,raw.y-st.lastRaw.y),
+            dot=big.x*s2.x+big.y*s2.y;
+      const jit=j.it;
       st.jump=null;
-      if(ns>0&&back<ns*.75&&back<24){
-        trust=true;                     // 当前点回到旧基准：野点，丢弃暂存点
-      } else {
-        const je={clientX:j.ev.clientX,clientY:j.ev.clientY,
-          pointerType:j.ev.pointerType||pt,pointerId:st.id,timeStamp:j.t,
-          pressure:j.ev.pressure,tiltX:j.ev.tiltX,tiltY:j.ev.tiltY,_trusted:true};
-        queue.splice(qi,0,je);qi--;continue;   // 不是野点：暂存点原样补回
+      if(!trust){
+        const b0=st.bias||{x:0,y:0},
+              dx=b0.x+(big.x-s2.x),dy=b0.y+(big.y-s2.y);
+        /* 平移增量超过一屏原生栏高度不可能是真漂移（野点 / 通道切换混进来的假点）。
+           只看数值上限，不用方向点积：手往上写、栏收起让 y 变大时方向天然相反，
+           按点积判野点会把真漂移整段带偏。 */
+        /* 地址栏 + 侧边栏 / 缩放会让 x、y 同时平移，向量长度天然超过单轴上限，
+           必须逐轴判断，否则整段平移被当成野点丢弃，只剩几根直角假线。 */
+        /* 预览器（App 内 WebView）的 pointerdown 与后续 move 差一整条原生
+           工具栏高度（200~330px），且这个差从落笔第一帧就恒定存在。
+           只在「一笔开头、还没建立正常步长」时放宽上限，让 ③ 分支一次
+           把恒定基准差设成 bias；中途突然出现同样大的跳变仍按野点处理。 */
+        const opening=!st.stepAvg;
+        const cap=opening?420:180,capV=opening?460:300;
+        const tooBig=Math.abs(dx-b0.x)>cap||Math.abs(dy-b0.y)>cap||Math.hypot(dx,dy)>capV;
+        if(tooBig||(ns>0&&back<ns*.6)){
+          /* ① 野点：丢弃暂存点，当前点不强制信任，继续走跳变检测。
+             野点与基准平移恰好同帧时，当前点仍带着平移量，
+             交给下一帧定性才能把这次平移补回来，不会整段漏补偿。 */
+        } else if(ns>26&&ns>nb*.75&&dot>0.55*nb*ns){
+          queue.splice(qi,0,{...jit,trusted:true});qi--;continue;  // ② 快速划动补回
+        } else {
+          /* ③ 基准整体平移：异常大步 − 后续正常步 = 这次的纯平移增量。
+             累加到已有 bias，基准恢复时增量恰好抵消，不会整笔跑飞。 */
+          /* 没有真平移时 big 与 s2 的差只是手速正常起伏（事件稀疏时尤其明显）。
+             用原生栏高度量级做下限，绝不把噪声累加进 bias 越滚越大。 */
+          const shift=Math.hypot(dx-b0.x,dy-b0.y);
+          if(shift>35&&shift<(!st.stepAvg?460:300)){
+            st.bias=(Math.abs(dx)<1&&Math.abs(dy)<1)?null:{x:dx,y:dy};
+            st.biasConst=opening;   // 落笔开头设定的恒定差，全程保留
+            raw=coord(it);              // 当前点按新 bias 重算
+          }
+          queue.splice(qi,0,{...jit,trusted:true});qi--;continue;
+        }
       }
     }
-    /* 跳变检测必须放在低通之前、用未平滑的原始坐标。
-       基准真变了（basisFix）时上面已经精确补偿过，这里只拦真正来历不明的超大跳点。 */
-    if(cur0&&cur0.kind!=='shape'&&st.lastRaw&&!ev._trusted&&!trust&&!basisFix){
-      const step={x:raw.x-st.lastRaw.x,y:raw.y-st.lastRaw.y};
-      const d=Math.hypot(step.x,step.y);
+    /* 跳变检测放在低通之前、用未平滑坐标；基准差值已精确补偿，不再整批豁免 */
+    if(cur0&&cur0.kind!=='shape'&&st.lastRaw&&!ev._trusted&&!trust){
+      const step={x:raw.x-st.lastRaw.x,y:raw.y-st.lastRaw.y},d=Math.hypot(step.x,step.y);
       /* 手机 WebView 的 timeStamp 会突然跳一大截（合并点延迟 / 时基异常），
          故 dt 封顶 50ms，再加一条与时刻无关的绝对天花板。 */
-      const dt=Math.min(50,Math.max(0,(ev.timeStamp||performance.now())-(st.lastRaw.t||0)));
-      if(d>45&&(d>70||d>30+dt*2)){
-        st.lp=null;                        // 别让低通把跳变拖成一段直线
-        st.jump={x:raw.x,y:raw.y,t:ev.timeStamp||performance.now(),ev};
-        continue;                          // 暂存，等下一点定性，绝不直接连线
+      const dt=Math.min(50,Math.max(0,it.t-(st.lastRaw.t||0)));
+      /* 原生栏 / 地址栏高度常只有 48~60px：光靠绝对阈值 70 会漏掉这类小幅度
+         整段平移，把它当成正常笔步写进去，后半笔整体偏一截。
+         用最近平均步长的倍数做自适应下限，正常快速划动不会误伤（会被 ② 补回）。 */
+      const avg=st.stepAvg||0,ls=st.lastStep||{x:0,y:0};
+      /* 只对「快速上下滑动」抬高阈值：这类运动一帧能到 70px，
+         dt=16ms 时 30+dt*2=62 会把每一步都判可疑并暂存，折返时再
+         错配成基准平移，整笔偏移。水平 / 慢速书写仍用灵敏阈值，
+         96~150px 的整段坐标平移照样能捕获补偿。 */
+      const fastVert=avg>28&&Math.abs(ls.y)>Math.abs(ls.x)*1.6;
+      const lim=fastVert?Math.max(90,avg*2.2+20,30+dt*4):null;
+      const sensitive=d>70||d>30+dt*2||(avg>0&&d>Math.max(30,avg*2.6+8));
+      const suspicious=d>28&&(fastVert?d>lim:sensitive);
+      if(suspicious){
+        st.lp=null;                      // 别让低通把跳变拖成一段直线
+        st.jump={it,x:raw.x,y:raw.y,t:it.t};
+        continue;                        // 暂存，等下一点定性，绝不直接连线
       }
     }
     let p=raw;
@@ -2816,31 +2906,31 @@ function feedPoints(st,evs,r,ch){
     if(!cur)continue;
     if(cur.kind==='shape')cur.p1={x:p.x,y:p.y};
     else{
-      const last=cur.points[cur.points.length-1];
-      const d=Math.hypot(p.x-last.x,p.y-last.y);
+      const last=cur.points[cur.points.length-1],d=Math.hypot(p.x-last.x,p.y-last.y);
       if(d>1){
         /* 低采样设备 / 高刷合并事件丢失时，快速移动一步能跨几百像素。
-           沿真实方向补几个中间点，避免出现一根尺子似的直线，也让插值与
-           擦除判定拿到连续的轨迹；补的点与原始点同一条线，不改变笔形。 */
+           沿真实方向补几个中间点，避免出现一根尺子似的直线 */
         if(d>28){
-          const k=Math.min(12,Math.ceil(d/24)),pr=pRatio(ev,ev.pointerType||pt),
-                tm=ev.timeStamp||performance.now();
+          const k=Math.min(12,Math.ceil(d/24)),pr=pRatio(ev,ev.pointerType||pt),tm=it.t;
           for(let j=1;j<k;j++){const t=j/k;
             cur.points.push({x:last.x+(p.x-last.x)*t,y:last.y+(p.y-last.y)*t});
             cur.ratios.push(pr);cur.ts.push(tm);}
         }
         cur.points.push({x:p.x,y:p.y});
         cur.ratios.push(pRatio(ev,ev.pointerType||pt));
-        cur.ts.push(ev.timeStamp||performance.now());
+        cur.ts.push(it.t);
         if(cur.tool==='chalk')chalkAt(cur,p);
         if(cur.tool==='spray')sprayAt(cur,p);
       }
-      if(st.lastRaw)st.lastStep={x:raw.x-st.lastRaw.x,y:raw.y-st.lastRaw.y};
-      st.lastRaw={x:raw.x,y:raw.y,t:ev.timeStamp||performance.now()};
+      if(st.lastRaw){
+        st.lastStep={x:raw.x-st.lastRaw.x,y:raw.y-st.lastRaw.y};
+        const sd=Math.hypot(st.lastStep.x,st.lastStep.y);
+        st.stepAvg=st.stepAvg?st.stepAvg*.7+sd*.3:sd;
+      }
+      st.lastRaw={x:raw.x,y:raw.y,t:it.t};
     }
   }
-  /* 极速模式：喂点只记轨迹，删和重建交给显示帧里那一次 flushErase。
-     频率稍微收一点，不再每批事件都整页重画，但手指底下照样擦完、松手不跳。 */
+  /* 极速模式：喂点只记轨迹，删和重建交给显示帧里那一次 flushErase */
   if(st.current&&st.current.tool==='eraser')scheduleRender();
 }
 function coalesced(e){
@@ -2887,7 +2977,13 @@ function endPointer(e){
     const bx=e.clientX,by=e.clientY;
     const bogus=!isFinite(bx)||!isFinite(by)||(bx===0&&by===0&&st.lastRaw&&
       (Math.abs(st.lastRaw.x)>40||Math.abs(st.lastRaw.y)>40));
-    if(!bogus)feedPoints(st,[e],ink.getBoundingClientRect(),null);
+    /* 事件坐标基准还挂着平移量 / 版面偏移时，抬手点可能属于另一套基准：
+       离笔尾太远就不喂，避免笔尾多出一条长直线。 */
+    if(!bogus&&st.lastRaw){
+      const pp=pos(e,ink.getBoundingClientRect());
+      if(Math.hypot(pp.x-st.lastRaw.x,pp.y-st.lastRaw.y)<60)
+        feedPoints(st,[e],ink.getBoundingClientRect(),null);
+    } else if(!bogus)feedPoints(st,[e],ink.getBoundingClientRect(),null);
   }
   // 落笔后还没轮到下一帧就抬手：先把最后的擦除点消化掉，再记撤销
   if(st.current&&st.current.tool==='eraser')flushEraseSt(st);
@@ -2919,13 +3015,19 @@ function endPointer(e){
   if(cur){
     /* 收笔时还挂着一个没定性的暂存大步（快速划完直接抬手）：按真实快速划动补回 */
     if(st.jump&&cur.kind!=='shape'&&cur.points&&cur.points.length){
-      const j=st.jump,last=cur.points[cur.points.length-1];
-      if(Math.hypot(j.x-last.x,j.y-last.y)>1){
-        cur.points.push({x:j.x,y:j.y});
-        cur.ratios.push(pRatio(j.ev,j.ev.pointerType||'mouse'));
+      /* 快速划完直接抬手：暂存点按当前 bias 现算后补回；
+         距离上限挡住「野点 / 基准切换点」被当成笔尾拉出长线。 */
+      const j=st.jump,b=st.bias||{x:0,y:0},
+            q={x:j.it.q.x+j.it.fx-b.x,y:j.it.q.y+j.it.fy-b.y},
+            last=cur.points[cur.points.length-1],
+            d=Math.hypot(q.x-last.x,q.y-last.y);
+      if(d>1&&d<40){
+        cur.points.push({x:q.x,y:q.y});
+        cur.ratios.push(pRatio(j.it.ev,j.it.ev.pointerType||'mouse'));
         cur.ts.push(j.t);
       }
     }
+
     st.jump=null;
     if(cur.tool==='eraser'){
       /* 画面在拖动中已经改完，这里只补一条撤销记录，松手不再有跳变 */
