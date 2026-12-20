@@ -1,1 +1,1 @@
-# Blackboard_Minimal.4.0
+# Blackboard_Minimal-4.0
